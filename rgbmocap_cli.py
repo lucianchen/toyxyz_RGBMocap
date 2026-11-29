@@ -1,4 +1,4 @@
-"""Headless RGB MoCap: one video, one person, ExMR, to FBX.
+"""Headless RGB MoCap: one video, one person, ExMR or FlowHMR, to FBX.
 
 Runs the same worker stages the GUI queues for ExMR "Reconstruct 3D" with Motion Correction on,
 in the same order and with the GUI's default settings, then exports the corrected source motion as
@@ -35,7 +35,9 @@ sys.dont_write_bytecode = True
 
 PREFIX = '@@MOCAP@@'
 RESULT = 'corrected_initial'
-STAGES = ('track', 'exmr_preprocess', 'exmr_features', 'exmr', 'correct', 'export')
+STAGES = {'exmr': ('track', 'exmr_preprocess', 'exmr_features', 'exmr', 'correct', 'export'),
+          # GUI order for FlowHMR with Motion Correction on (motion_tools.MotionTool.stages).
+          'flowhmr': ('track', 'flow_camera', 'flow_features', 'flowhmr', 'correct', 'flow_export')}
 
 
 class StageFailed(RuntimeError):
@@ -46,10 +48,15 @@ def log(message: str) -> None:
     print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
 
 
-def worker_env(compute_mode: str) -> dict:
+def worker_env(compute_mode: str, flow_camera: str = 'static') -> dict:
     env = dict(os.environ)
     env.update(RGB_MOCAP_COMPUTE_MODE=compute_mode, RGB_MOCAP_RESOURCE_SAFETY='1',
                RGB_MOCAP_EXMR_OPTIONS=json.dumps({'static_camera': True, 'smoothing': 'global'}),
+               # FlowHMR: GUI defaults (Fast SAM, adaptive batches, GPU crops, 4-frame hands on; HaMeR off).
+               # Camera interval -1 = Static Camera (skips VGGT), 0 = Moving / Unknown - Auto.
+               RGB_MOCAP_FLOW_INTERVAL='-1' if flow_camera == 'static' else '0', RGB_MOCAP_FLOW_FAST_SAM='1',
+               RGB_MOCAP_FLOW_BATCH4='1', RGB_MOCAP_FLOW_GPU_CROP='1', RGB_MOCAP_FLOW_HAND_STRIDE4='1',
+               RGB_MOCAP_FLOW_HAMER='0',
                PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
     return env
 
@@ -110,9 +117,12 @@ def run_character(job: dict, project: Path | None, env: dict, verbose: bool) -> 
     return json.loads(complete.read_text(encoding='utf-8'))
 
 
-def check_models() -> None:
+def check_models(tool: str, flow_camera: str) -> None:
     from mocap.models import STAGE_REQUIREMENTS, BY_KEY, ready
-    keys = sorted({k for stage in ('people', *STAGES[1:]) for k in STAGE_REQUIREMENTS.get(stage, ())} | {'yolo'})
+    stages = [s for s in STAGES[tool][1:] if not (s == 'flow_camera' and flow_camera == 'static')]
+    if tool == 'flowhmr':  # the GUI checks flow_export's files for correct/export
+        stages = ['flow_export' if s in ('correct', 'flow_export') else s for s in stages]
+    keys = sorted({k for stage in ('people', *stages) for k in STAGE_REQUIREMENTS.get(stage, ())} | {'yolo'})
     missing = [BY_KEY[k].relative for k in keys if k in BY_KEY and not ready(BY_KEY[k])]
     if missing:
         raise SystemExit('Missing or invalid model files (prepare them in Model Manager):\n  ' + '\n  '.join(map(str, missing)))
@@ -128,6 +138,9 @@ def main() -> int:
     parser.add_argument('--character', type=Path, action='append', default=[],
                         help='Character FBX/VRM/PMX to retarget to and export (repeatable)')
     parser.add_argument('--no-source-fbx', action='store_true', help='Skip the source (SMPL-X) FBX export')
+    parser.add_argument('--motion-tool', choices=['exmr', 'flowhmr'], default='exmr', help='AI Motion Model (default ExMR)')
+    parser.add_argument('--flow-camera', choices=['static', 'auto'], default='static',
+                        help='FlowHMR Camera / Sampling: static (no VGGT) or auto (Moving / Unknown, needs VGGT-Omega)')
     parser.add_argument('--compute-mode', choices=['auto', 'low'], default='auto', help='Resource Mode (GUI: Automatic / Low Memory)')
     parser.add_argument('-v', '--verbose', action='store_true', help='Echo worker output')
     args = parser.parse_args()
@@ -141,27 +154,31 @@ def main() -> int:
         state = json.loads((ROOT / '.setup/git-runtime-state.json').read_text(encoding='utf8'))
         if not state:
             raise SystemExit('Run install.cmd first.')
-        check_models()
-        env = worker_env(args.compute_mode)
+        tool = args.motion_tool
+        check_models(tool, args.flow_camera)
+        env = worker_env(args.compute_mode, args.flow_camera)
         from mocap.video import probe
         info = probe(video)
         end = args.end if args.end is not None else float(info['duration'])
         started = time.monotonic()
 
-        events = run_stage('prepare', '--video', video, '--start', args.start, '--end', end, '--motion-tool', 'exmr',
+        events = run_stage('prepare', '--video', video, '--start', args.start, '--end', end, '--motion-tool', tool,
                            '--result', RESULT, env=env, verbose=args.verbose)
         project = Path(next(e for e in events if e.get('type') == 'prepared')['project'])
         log(f'project {project}')
 
         run_stage('track', '--project', project, env=env, verbose=args.verbose)
         from mocap.queue_groups import _batch_args, remove_request, write_request
-        request = write_request('exmr_batch', _batch_args(project, 'all', [dict(project=str(project), result='auto', force=False)]))
+        if tool == 'flowhmr':
+            run_stage('flow_camera', '--project', project, env=env, verbose=args.verbose)
+        batch = 'exmr_batch' if tool == 'exmr' else 'flow_batch'  # one actor: features + motion joined, as the GUI queues it
+        request = write_request(batch, _batch_args(project, 'all', [dict(project=str(project), result='auto', force=False)]))
         try:
-            run_stage('exmr_batch', '--request', request, '--project', project, env=env, verbose=args.verbose)
+            run_stage(batch, '--request', request, '--project', project, env=env, verbose=args.verbose)
         finally:
             remove_request(request)
         run_stage('correct', '--project', project, '--result', RESULT, env=env, verbose=args.verbose)
-        run_stage('export', '--project', project, '--result', RESULT, env=env, verbose=args.verbose)
+        run_stage(STAGES[tool][-1], '--project', project, '--result', RESULT, env=env, verbose=args.verbose)
 
         from mocap.motion_tools import selected_export
         source = selected_export(project, RESULT)
