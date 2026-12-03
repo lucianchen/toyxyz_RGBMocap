@@ -138,7 +138,8 @@ def main() -> int:
     parser.add_argument('--character', type=Path, action='append', default=[],
                         help='Character FBX/VRM/PMX to retarget to and export (repeatable)')
     parser.add_argument('--no-source-fbx', action='store_true', help='Skip the source (SMPL-X) FBX export')
-    parser.add_argument('--motion-tool', choices=['exmr', 'flowhmr'], default='exmr', help='AI Motion Model (default ExMR)')
+    parser.add_argument('--motion-tool', choices=['exmr', 'flowhmr'], default='flowhmr',
+                        help='AI Motion Model (default FlowHMR: Owner choice 2026-12-03 after a side-by-side dance test; exmr kept for comparison)')
     parser.add_argument('--flow-camera', choices=['static', 'auto'], default='static',
                         help='FlowHMR Camera / Sampling: static (no VGGT) or auto (Moving / Unknown, needs VGGT-Omega)')
     parser.add_argument('--compute-mode', choices=['auto', 'low'], default='auto', help='Resource Mode (GUI: Automatic / Low Memory)')
