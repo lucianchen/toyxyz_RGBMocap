@@ -48,14 +48,14 @@ def log(message: str) -> None:
     print(f'[{time.strftime("%H:%M:%S")}] {message}', flush=True)
 
 
-def worker_env(compute_mode: str, flow_camera: str = 'static') -> dict:
+def worker_env(compute_mode: str, flow_camera: str = 'static', hand_stride4: bool = True) -> dict:
     env = dict(os.environ)
     env.update(RGB_MOCAP_COMPUTE_MODE=compute_mode, RGB_MOCAP_RESOURCE_SAFETY='1',
                RGB_MOCAP_EXMR_OPTIONS=json.dumps({'static_camera': True, 'smoothing': 'global'}),
                # FlowHMR: GUI defaults (Fast SAM, adaptive batches, GPU crops, 4-frame hands on; HaMeR off).
                # Camera interval -1 = Static Camera (skips VGGT), 0 = Moving / Unknown - Auto.
                RGB_MOCAP_FLOW_INTERVAL='-1' if flow_camera == 'static' else '0', RGB_MOCAP_FLOW_FAST_SAM='1',
-               RGB_MOCAP_FLOW_BATCH4='1', RGB_MOCAP_FLOW_GPU_CROP='1', RGB_MOCAP_FLOW_HAND_STRIDE4='1',
+               RGB_MOCAP_FLOW_BATCH4='1', RGB_MOCAP_FLOW_GPU_CROP='1', RGB_MOCAP_FLOW_HAND_STRIDE4='1' if hand_stride4 else '0',
                RGB_MOCAP_FLOW_HAMER='0',
                PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
     return env
@@ -142,6 +142,8 @@ def main() -> int:
                         help='AI Motion Model (default FlowHMR: Owner choice 2026-12-03 after a side-by-side dance test; exmr kept for comparison)')
     parser.add_argument('--flow-camera', choices=['static', 'auto'], default='static',
                         help='FlowHMR Camera / Sampling: static (no VGGT) or auto (Moving / Unknown, needs VGGT-Omega)')
+    parser.add_argument('--flow-hand-stride4', choices=['on', 'off'], default='on',
+                        help='FlowHMR 4-Frame Hand Sampling (GUI default on; off infers hand features every frame)')
     parser.add_argument('--compute-mode', choices=['auto', 'low'], default='auto', help='Resource Mode (GUI: Automatic / Low Memory)')
     parser.add_argument('-v', '--verbose', action='store_true', help='Echo worker output')
     args = parser.parse_args()
@@ -157,7 +159,7 @@ def main() -> int:
             raise SystemExit('Run install.cmd first.')
         tool = args.motion_tool
         check_models(tool, args.flow_camera)
-        env = worker_env(args.compute_mode, args.flow_camera)
+        env = worker_env(args.compute_mode, args.flow_camera, args.flow_hand_stride4 == 'on')
         from mocap.video import probe
         info = probe(video)
         end = args.end if args.end is not None else float(info['duration'])
